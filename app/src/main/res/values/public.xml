@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <public type="drawable" name="cover" id="0x7f020000" />
-    <public type="drawable" name="icon" id="0x7f020001" />
+    <public type="drawable" name="menu_art" id="0x7f020000" />
+    <public type="drawable" name="app_icon" id="0x7f020001" />
 </resources>

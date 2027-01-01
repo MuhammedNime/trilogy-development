@@ -1,65 +1,113 @@
 package iq.alawi.trilogy;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
-import android.graphics.Bitmap;
-import android.graphics.Canvas;
-import android.graphics.Paint;
-import android.graphics.Rect;
-import android.graphics.Typeface;
+import android.net.Uri;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
-import android.media.AudioTrack;
 import android.os.Bundle;
-import android.os.Process;
-import android.os.SystemClock;
+import android.os.Build;
 import android.util.Log;
-import android.view.MotionEvent;
 import android.view.View;
+import android.view.KeyEvent;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.text.InputFilter;
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.util.concurrent.ArrayBlockingQueue;
+import java.nio.charset.StandardCharsets;
+import java.text.DateFormat;
+import java.util.Date;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 
 /* JADX INFO: loaded from: classes.dex */
-public class Arena extends Activity {
+public class Arena extends Activity implements ControllerPad.Listener, AudioOutput.State {
+    private static final long ROM_SIZE = 10_485_760L;
+    private static final long MAX_SAVE_SIZE = 67_108_864L;
+    private static final int REQUEST_ROM = 4201;
+    private static final int REQUEST_SAVE_IMPORT = 4202;
+    private static final int REQUEST_SAVE_EXPORT = 4203;
+    private static final String[] GAMEPAD_PREF_KEYS = {
+            "gamepadUp", "gamepadDown", "gamepadLeft", "gamepadRight",
+            "gamepadA", "gamepadB", "gamepadC", "gamepadX", "gamepadY", "gamepadZ",
+            "gamepadL1", "gamepadR1", "gamepadStart"
+    };
+    private static final int[] GAMEPAD_DEFAULT_CODES = {
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
+            KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BUTTON_C,
+            KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_BUTTON_Y, KeyEvent.KEYCODE_BUTTON_Z,
+            KeyEvent.KEYCODE_BUTTON_L1, KeyEvent.KEYCODE_BUTTON_R1, KeyEvent.KEYCODE_BUTTON_START
+    };
+    private static final int[] GAMEPAD_ACTION_BITS = {16, 32, 64, 128, 2, 1, 256, 1024, 512, 2048, 4096, 4096, 8};
+    private static volatile UnsatisfiedLinkError nativeLoadFailure;
+
     boolean ar;
     boolean atHome;
+    volatile boolean destroyed;
     volatile boolean edit;
     volatile boolean fin;
     volatile int flags;
+    volatile int hardwareMask;
     volatile boolean inMove;
     LinearLayout list;
     volatile int mask;
+    volatile int touchMask;
     volatile boolean mute;
-    Pad pad;
+    volatile float volume = 0.8f;
+    ControllerPad pad;
+    volatile boolean romMissing;
+    volatile boolean importingRom;
     View panel;
     SharedPreferences pref;
     volatile boolean quit;
     volatile boolean ready;
     FrameLayout root;
-    DisplayView screen;
+    GameScreen screen;
     volatile int slot;
     boolean started;
+    String startupError;
+    String startupDiagnostic;
+    volatile String pageKind = "home";
     Thread worker;
+    Thread importer;
+    volatile Thread saveTransfer;
+    int pendingSaveTransferSlot;
+    private volatile boolean workerRestartPending;
     volatile boolean paused = true;
     volatile boolean menu = true;
     volatile int action = -1;
     final ConcurrentLinkedQueue<Runnable> jobs = new ConcurrentLinkedQueue<>();
+    private final HashMap<Long, Integer> hardwareKeys = new HashMap<>();
+    private int hardwareFacing = 64;
+    private int captureGamepadAction = -1;
+    private int captureReleaseDevice;
+    private int captureReleaseKey;
+    private boolean captureReleasePending;
 
     native void closeCore();
 
@@ -76,8 +124,12 @@ public class Arena extends Activity {
     native int step(int i, int i2, int i3, short[] sArr);
 
     static {
-        System.loadLibrary("retro");
-        System.loadLibrary("arena");
+        try {
+            System.loadLibrary("retro");
+            System.loadLibrary("arena");
+        } catch (UnsatisfiedLinkError error) {
+            nativeLoadFailure = error;
+        }
     }
 
     String l(String str, String str2) {
@@ -110,19 +162,19 @@ public class Arena extends Activity {
         this.ar = sharedPreferences.getBoolean("ar", true);
         this.flags = this.pref.getInt("flags", 0);
         this.mute = this.pref.getBoolean("mute", false);
+        this.slot = Math.max(0, Math.min(2, this.pref.getInt("slot", 0)));
+        this.volume = Math.max(0.0f, Math.min(1.0f, this.pref.getFloat("volume", 0.8f)));
         FrameLayout frameLayout = new FrameLayout(this);
         this.root = frameLayout;
         setContentView(frameLayout);
-        DisplayView displayView = new DisplayView();
+        GameScreen displayView = new GameScreen(this, this::frame);
         this.screen = displayView;
         this.root.addView(displayView);
-        Pad pad = new Pad();
+        ControllerPad pad = new ControllerPad(this, this.pref, this);
         this.pad = pad;
         this.root.addView(pad);
         home();
-        Thread thread = new Thread(new Arena$$ExternalSyntheticLambda25(this));
-        this.worker = thread;
-        thread.start();
+        startWorker();
     }
 
     @Override // android.app.Activity
@@ -134,18 +186,404 @@ public class Arena extends Activity {
     @Override // android.app.Activity
     protected void onPause() {
         this.paused = true;
-        this.mask = 0;
+        this.captureGamepadAction = -1;
+        this.captureReleasePending = false;
+        clearInput();
         super.onPause();
     }
 
     @Override // android.app.Activity
     protected void onDestroy() {
+        this.destroyed = true;
         this.quit = true;
+        clearInput();
+        Thread thread = this.importer;
+        if (thread != null) {
+            thread.interrupt();
+        }
+        thread = this.saveTransfer;
+        if (thread != null) {
+            thread.interrupt();
+        }
+        thread = this.worker;
+        if (thread != null) {
+            thread.interrupt();
+        }
         try {
-            this.worker.join(800L);
-        } catch (Exception e) {
+            if (thread != null) {
+                thread.join(1200L);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
         super.onDestroy();
+    }
+
+    private synchronized void startWorker() {
+        if (this.destroyed) {
+            return;
+        }
+        Thread current = this.worker;
+        if (current != null && current.isAlive()) {
+            if (!this.workerRestartPending) {
+                this.workerRestartPending = true;
+                Thread waiter = new Thread(() -> {
+                    try {
+                        current.join();
+                    } catch (InterruptedException error) {
+                        Thread.currentThread().interrupt();
+                    }
+                    runOnUiThread(() -> {
+                        synchronized (Arena.this) {
+                            Arena.this.workerRestartPending = false;
+                        }
+                        Arena.this.startWorker();
+                    });
+                }, "arena-core-restart");
+                waiter.start();
+            }
+            return;
+        }
+        this.quit = false;
+        Thread thread = new Thread(this::loop, "arena-core");
+        this.worker = thread;
+        thread.start();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_ROM && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            importRom(data.getData());
+        } else if (requestCode == REQUEST_SAVE_IMPORT && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            importSave(data.getData(), this.pendingSaveTransferSlot);
+        } else if (requestCode == REQUEST_SAVE_EXPORT && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            exportSave(data.getData(), this.pendingSaveTransferSlot);
+        }
+    }
+
+    private void chooseRom() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        try {
+            startActivityForResult(intent, REQUEST_ROM);
+        } catch (ActivityNotFoundException error) {
+            toast(l("ما لقيت تطبيق لاختيار الملف", "No file picker is available"));
+        }
+    }
+
+    private File slotFile(int slotIndex) {
+        return new File(getFilesDir(), "classic-slot" + slotIndex);
+    }
+
+    private String defaultSlotName(int slotIndex) {
+        return l("خانة " + (slotIndex + 1), "Slot " + (slotIndex + 1));
+    }
+
+    private String slotName(int slotIndex) {
+        String value = this.pref.getString("slotName" + slotIndex, "");
+        return value == null || value.trim().isEmpty() ? defaultSlotName(slotIndex) : value.trim();
+    }
+
+    private void renameSelectedSlot() {
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(32)});
+        input.setText(slotName(this.slot));
+        input.setSelection(input.length());
+        new AlertDialog.Builder(this)
+                .setTitle(l("اسم خانة الحفظ", "Save slot name"))
+                .setView(input)
+                .setNegativeButton(l("إلغاء", "Cancel"), null)
+                .setPositiveButton(l("حفظ الاسم", "Save name"), (dialog, which) -> {
+                    String value = input.getText().toString().trim();
+                    this.pref.edit().putString("slotName" + this.slot, value).apply();
+                    saves();
+                })
+                .show();
+    }
+
+    private void requestSaveImport() {
+        if (!this.ready || this.destroyed) {
+            toast(l("انتظر حتى يجهز المحاكي", "Wait for the emulator to start"));
+            return;
+        }
+        this.pendingSaveTransferSlot = this.slot;
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        try {
+            startActivityForResult(intent, REQUEST_SAVE_IMPORT);
+        } catch (ActivityNotFoundException error) {
+            toast(l("ما لقيت تطبيق لاختيار الملف", "No file picker is available"));
+        }
+    }
+
+    private void requestSaveExport() {
+        File save = slotFile(this.slot);
+        if (!save.isFile() || save.length() == 0L) {
+            toast(l("الخانة المحددة فارغة", "The selected slot is empty"));
+            return;
+        }
+        Thread transfer = this.saveTransfer;
+        if (transfer != null && transfer.isAlive()) {
+            toast(l("انتظر انتهاء عملية نقل الحفظ الحالية", "Wait for the current save transfer to finish"));
+            return;
+        }
+        this.pendingSaveTransferSlot = this.slot;
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("application/octet-stream");
+        intent.putExtra(Intent.EXTRA_TITLE, "classic-slot" + this.slot + ".state");
+        try {
+            startActivityForResult(intent, REQUEST_SAVE_EXPORT);
+        } catch (ActivityNotFoundException error) {
+            toast(l("ما لقيت تطبيق لحفظ الملف", "No file picker is available"));
+        }
+    }
+
+    private synchronized boolean startSaveTransfer(Thread thread) {
+        if (this.destroyed) {
+            return false;
+        }
+        Thread current = this.saveTransfer;
+        if (current != null && current.isAlive()) {
+            toast(l("في عملية نقل حفظ شغّالة", "A save transfer is already running"));
+            return false;
+        }
+        this.saveTransfer = thread;
+        thread.start();
+        return true;
+    }
+
+    private void importSave(Uri uri, int targetSlot) {
+        if (slotFile(targetSlot).isFile()) {
+            new AlertDialog.Builder(this)
+                    .setTitle(l("استبدال خانة الحفظ؟", "Replace this save slot?"))
+                    .setMessage(l("سيُستبدل الحفظ الموجود. تأكد أن الملف من نسخة متوافقة قبل الاستعادة.", "The current save will be replaced. Make sure the file is from a compatible build before restoring it."))
+                    .setNegativeButton(l("إلغاء", "Cancel"), null)
+                    .setPositiveButton(l("استبدال", "Replace"), (dialog, which) -> copySaveImport(uri, targetSlot))
+                    .show();
+            return;
+        }
+        copySaveImport(uri, targetSlot);
+    }
+
+    private void copySaveImport(Uri uri, int targetSlot) {
+        Thread thread = new Thread(() -> {
+            File temporary = null;
+            try (InputStream input = getContentResolver().openInputStream(uri)) {
+                if (input == null) {
+                    throw new IOException("Could not open selected save file");
+                }
+                temporary = new File(getCacheDir(), "slot-import-" + targetSlot + "-" + System.nanoTime() + ".tmp");
+                long copied = 0L;
+                try (FileOutputStream output = new FileOutputStream(temporary, false)) {
+                    byte[] buffer = new byte[32768];
+                    int count;
+                    while ((count = input.read(buffer)) != -1) {
+                        if (Thread.currentThread().isInterrupted()) {
+                            throw new IOException("Save import cancelled");
+                        }
+                        output.write(buffer, 0, count);
+                        copied += count;
+                        if (copied > MAX_SAVE_SIZE) {
+                            throw new IOException("Selected save file is too large");
+                        }
+                    }
+                    output.flush();
+                }
+                if (copied == 0L) {
+                    throw new IOException("Selected save file is empty");
+                }
+                if (this.destroyed) {
+                    temporary.delete();
+                    return;
+                }
+                File staged = temporary;
+                this.jobs.add(() -> installImportedSave(staged, targetSlot));
+            } catch (Exception error) {
+                if (temporary != null) {
+                    temporary.delete();
+                }
+                Log.e("Arena", "Save import failed", error);
+                toast(l("ما قدرنا نستورد ملف الحفظ", "Could not import the save file"));
+            } finally {
+                this.saveTransfer = null;
+            }
+        }, "arena-save-import");
+        startSaveTransfer(thread);
+    }
+
+    private void installImportedSave(File temporary, int targetSlot) {
+        File destination = slotFile(targetSlot);
+        boolean success = !this.destroyed && temporary.isFile() && temporary.length() > 0L && replaceFile(temporary, destination);
+        if (!success) {
+            temporary.delete();
+        }
+        toast(success
+                ? l("تم استيراد الحفظ إلى " + slotName(targetSlot), "Save imported to " + slotName(targetSlot))
+                : l("تعذّر استيراد الحفظ؛ بقيت الخانة كما هي", "Could not import the save; the slot was left unchanged"));
+        if (success && "saves".equals(this.pageKind)) {
+            runOnUiThread(this::saves);
+        }
+    }
+
+    private void exportSave(Uri uri, int targetSlot) {
+        this.jobs.add(() -> {
+            if (this.destroyed) {
+                return;
+            }
+            File source = slotFile(targetSlot);
+            if (!source.isFile() || source.length() == 0L) {
+                toast(l("الخانة المحددة فارغة", "The selected slot is empty"));
+                return;
+            }
+            File snapshot = new File(getCacheDir(), "slot-export-" + targetSlot + "-" + System.nanoTime() + ".tmp");
+            try (FileInputStream input = new FileInputStream(source);
+                 FileOutputStream output = new FileOutputStream(snapshot, false)) {
+                byte[] buffer = new byte[32768];
+                int count;
+                while ((count = input.read(buffer)) != -1) {
+                    output.write(buffer, 0, count);
+                }
+                output.flush();
+            } catch (IOException error) {
+                snapshot.delete();
+                Log.e("Arena", "Could not snapshot save for export", error);
+                toast(l("تعذّر تجهيز نسخة التصدير", "Could not prepare the export copy"));
+                return;
+            }
+            if (this.destroyed) {
+                snapshot.delete();
+                return;
+            }
+            Thread thread = new Thread(() -> {
+                try (FileInputStream input = new FileInputStream(snapshot);
+                     java.io.OutputStream output = getContentResolver().openOutputStream(uri)) {
+                    if (output == null) {
+                        throw new IOException("Could not open export destination");
+                    }
+                    byte[] buffer = new byte[32768];
+                    int count;
+                    while ((count = input.read(buffer)) != -1) {
+                        if (Thread.currentThread().isInterrupted()) {
+                            throw new IOException("Save export cancelled");
+                        }
+                        output.write(buffer, 0, count);
+                    }
+                    output.flush();
+                    toast(l("تم تصدير " + slotName(targetSlot), "Exported " + slotName(targetSlot)));
+                } catch (Exception error) {
+                    Log.e("Arena", "Save export failed", error);
+                    toast(l("ما قدرنا نصدر ملف الحفظ", "Could not export the save file"));
+                } finally {
+                    snapshot.delete();
+                    this.saveTransfer = null;
+                }
+            }, "arena-save-export");
+            if (!startSaveTransfer(thread)) {
+                snapshot.delete();
+            }
+        });
+    }
+
+    private void importRom(Uri uri) {
+        if (this.importingRom || this.destroyed) {
+            return;
+        }
+        this.importingRom = true;
+        this.startupError = null;
+        this.startupDiagnostic = null;
+        home();
+        Thread thread = new Thread(() -> {
+            try (InputStream input = getContentResolver().openInputStream(uri)) {
+                if (input == null) {
+                    throw new IOException("Could not open selected file");
+                }
+                installRom(input);
+                runOnUiThread(() -> {
+                    this.importingRom = false;
+                    this.romMissing = false;
+                    this.startupError = null;
+                    if (!this.destroyed) {
+                        home();
+                        startWorker();
+                    }
+                });
+            } catch (Exception error) {
+                Log.e("Arena", "ROM import failed", error);
+                runOnUiThread(() -> {
+                    this.importingRom = false;
+                    this.romMissing = true;
+                    this.startupError = l("ما قدرنا نقرأ ملف اللعبة: ", "Could not read the game file: ") + error.getMessage();
+                    if (!this.destroyed) {
+                        home();
+                    }
+                });
+            }
+        }, "arena-rom-import");
+        this.importer = thread;
+        thread.start();
+    }
+
+    private File installRom(InputStream input) throws IOException {
+        File destination = new File(getFilesDir(), "classic5125.md");
+        File temporary = new File(getFilesDir(), "classic5125.md.tmp");
+        long copied = 0;
+        try (FileOutputStream output = new FileOutputStream(temporary, false)) {
+            byte[] buffer = new byte[65536];
+            int count;
+            while ((count = input.read(buffer)) != -1) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new IOException("ROM import cancelled");
+                }
+                copied += count;
+                if (copied > ROM_SIZE) {
+                    throw new IOException("ROM has an unexpected size");
+                }
+                output.write(buffer, 0, count);
+            }
+            output.flush();
+            output.getFD().sync();
+        } catch (IOException error) {
+            temporary.delete();
+            throw error;
+        }
+        if (copied != ROM_SIZE) {
+            temporary.delete();
+            throw new IOException("ROM has an unexpected size");
+        }
+        if (!replaceFile(temporary, destination)) {
+            temporary.delete();
+            throw new IOException("Could not move the validated ROM into app storage");
+        }
+        return destination;
+    }
+
+    private boolean replaceFile(File source, File destination) {
+        if (source.renameTo(destination)) {
+            return true;
+        }
+        File backup = new File(destination.getParentFile(), destination.getName() + ".bak");
+        if (backup.exists() && !backup.delete()) {
+            return false;
+        }
+        boolean hadDestination = destination.exists();
+        if (hadDestination && !destination.renameTo(backup)) {
+            return false;
+        }
+        if (source.renameTo(destination)) {
+            if (hadDestination) {
+                backup.delete();
+            }
+            return true;
+        }
+        if (hadDestination && !backup.renameTo(destination)) {
+            Log.e("Arena", "Could not restore the previous file after a failed replacement");
+        }
+        return false;
     }
 
     @Override // android.app.Activity
@@ -163,403 +601,435 @@ public class Arena extends Activity {
         }
     }
 
-    /* JADX INFO: renamed from: lambda$1$iq-alawi-trilogy-Arena, reason: not valid java name */
-    /* synthetic */ void m0lambda$1$iqalawitrilogyArena(String str) {
-        Toast.makeText(this, str, 0).show();
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        boolean gamepad = event.isFromSource(android.view.InputDevice.SOURCE_GAMEPAD)
+                || event.isFromSource(android.view.InputDevice.SOURCE_JOYSTICK)
+                || event.isFromSource(android.view.InputDevice.SOURCE_DPAD);
+        if (!gamepad) {
+            return super.dispatchKeyEvent(event);
+        }
+        int keyCode = event.getKeyCode();
+        if (this.captureReleasePending && event.getDeviceId() == this.captureReleaseDevice && keyCode == this.captureReleaseKey && event.getAction() == KeyEvent.ACTION_UP) {
+            this.captureReleasePending = false;
+            return true;
+        }
+        if (this.captureGamepadAction >= 0 && event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+            if (keyCode == KeyEvent.KEYCODE_BUTTON_MODE) {
+                toast(l("زر القائمة محجوز للتنقل", "The Mode button is reserved for menu navigation"));
+                return true;
+            }
+            int action = this.captureGamepadAction;
+            String[] actionNames = gamepadActionNames();
+            for (int i = 0; i < GAMEPAD_PREF_KEYS.length; i++) {
+                if (i != action && this.pref.getInt(GAMEPAD_PREF_KEYS[i], GAMEPAD_DEFAULT_CODES[i]) == keyCode) {
+                    String existing = actionNames[i];
+                    toast(l("الزر مخصص مسبقاً لـ " + existing, "That button is already assigned to " + existing));
+                    return true;
+                }
+            }
+            this.pref.edit().putInt(GAMEPAD_PREF_KEYS[action], keyCode).apply();
+            this.captureGamepadAction = -1;
+            this.captureReleasePending = true;
+            this.captureReleaseDevice = event.getDeviceId();
+            this.captureReleaseKey = keyCode;
+            this.hardwareKeys.clear();
+            updateCombinedMask();
+            String name = actionNames[action];
+            toast(l("تم تخصيص " + name, name + " was remapped"));
+            return true;
+        }
+        if (!this.ready) {
+            return super.dispatchKeyEvent(event);
+        }
+        if (keyCode == KeyEvent.KEYCODE_BUTTON_MODE) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                if (this.menu) {
+                    play();
+                } else {
+                    home();
+                }
+            }
+            return true;
+        }
+        if (this.menu) {
+            return super.dispatchKeyEvent(event);
+        }
+        int bits = gamepadBits(keyCode);
+        if (bits == 0) {
+            return super.dispatchKeyEvent(event);
+        }
+        long key = (((long) event.getDeviceId()) << 32) | (keyCode & 0xffffffffL);
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            if (event.getRepeatCount() == 0) {
+                if ((bits & 64) != 0) {
+                    this.hardwareFacing = 64;
+                } else if ((bits & 128) != 0) {
+                    this.hardwareFacing = 128;
+                }
+                this.hardwareKeys.put(key, bits);
+                updateCombinedMask();
+            }
+            return true;
+        }
+        if (event.getAction() == KeyEvent.ACTION_UP) {
+            this.hardwareKeys.remove(key);
+            updateCombinedMask();
+            return true;
+        }
+        return true;
+    }
+
+    private int gamepadBits(int keyCode) {
+        int bits = 0;
+        for (int i = 0; i < GAMEPAD_PREF_KEYS.length; i++) {
+            int mappedCode = this.pref.getInt(GAMEPAD_PREF_KEYS[i], GAMEPAD_DEFAULT_CODES[i]);
+            if (keyCode == mappedCode) {
+                bits |= i == 10 || i == 11 ? 2048 | this.hardwareFacing : GAMEPAD_ACTION_BITS[i];
+            }
+        }
+        return bits;
+    }
+
+    private String[] gamepadActionNames() {
+        return new String[]{
+                l("اتجاه أعلى", "Up"), l("اتجاه أسفل", "Down"), l("اتجاه يسار", "Left"), l("اتجاه يمين", "Right"),
+                "A", "B", "C", "X", "Y", "Z", "L1", "R1", l("بدء", "Start")
+        };
+    }
+
+    private void remapGamepad() {
+        String[] names = gamepadActionNames();
+        new AlertDialog.Builder(this)
+                .setTitle(l("اختر الزر الذي تريد تغييره", "Choose the gamepad action to remap"))
+                .setItems(names, (dialog, which) -> {
+                    this.captureGamepadAction = which;
+                    toast(l("اضغط الزر الجديد على يد التحكم", "Press the new button on your gamepad"));
+                })
+                .setNegativeButton(l("إلغاء", "Cancel"), null)
+                .show();
+    }
+
+    private void resetGamepadMappings() {
+        SharedPreferences.Editor editor = this.pref.edit();
+        for (String key : GAMEPAD_PREF_KEYS) {
+            editor.remove(key);
+        }
+        editor.apply();
+        this.captureGamepadAction = -1;
+        this.captureReleasePending = false;
+        this.hardwareKeys.clear();
+        updateCombinedMask();
+        toast(l("رجعت أزرار يد التحكم للوضع الافتراضي", "Gamepad mappings reset to default"));
+    }
+
+    private void updateCombinedMask() {
+        int hardware = 0;
+        for (int bits : this.hardwareKeys.values()) {
+            hardware |= bits;
+        }
+        this.hardwareMask = hardware;
+        this.mask = this.touchMask | hardware;
+        if (this.pad != null) {
+            this.pad.invalidate();
+        }
+    }
+
+    private void clearInput() {
+        this.touchMask = 0;
+        this.hardwareMask = 0;
+        this.hardwareKeys.clear();
+        this.mask = 0;
+        if (this.pad != null) {
+            this.pad.invalidate();
+        }
     }
 
     void toast(String str) {
-        runOnUiThread(new Arena$$ExternalSyntheticLambda29(this, str));
-    }
-
-    class DisplayView extends View {
-        Bitmap bitmap;
-        final int[] data;
-        final Rect dst;
-        final Paint paint;
-        volatile int pending;
-
-        DisplayView() {
-            super(Arena.this);
-            Paint paint = new Paint();
-            this.paint = paint;
-            this.dst = new Rect();
-            this.data = new int[414720];
-            paint.setFilterBitmap(false);
-            setBackgroundColor(-16777216);
-        }
-
-        void send() {
-            if (this.pending == 0) {
-                this.pending = Arena.this.frame(this.data);
-                postInvalidateOnAnimation();
-            }
-        }
-
-        @Override // android.view.View
-        protected void onDraw(Canvas canvas) {
-            int i = this.pending;
-            if (i != 0) {
-                int i2 = i >>> 16;
-                int i3 = i & 65535;
-                if (i2 > 0 && i3 > 0) {
-                    try {
-                        Bitmap bitmap = this.bitmap;
-                        if (bitmap == null || bitmap.getWidth() != i2 || this.bitmap.getHeight() != i3) {
-                            this.bitmap = Bitmap.createBitmap(i2, i3, Bitmap.Config.ARGB_8888);
-                        }
-                        this.bitmap.setPixels(this.data, 0, i2, 0, 0, i2, i3);
-                    } catch (Throwable th) {
-                        this.pending = 0;
-                        throw th;
-                    }
+        if (!this.destroyed) {
+            runOnUiThread(() -> {
+                if (!this.destroyed) {
+                    Toast.makeText(this, str, Toast.LENGTH_SHORT).show();
                 }
-                this.pending = 0;
-            }
-            if (this.bitmap == null) {
-                return;
-            }
-            int width = getWidth();
-            int height = getHeight();
-            int iMin = Math.min(width, (height * 4) / 3);
-            int iMin2 = Math.min(height, (width * 3) / 4);
-            this.dst.set((width - iMin) / 2, (height - iMin2) / 2, (width + iMin) / 2, (height + iMin2) / 2);
-            canvas.drawBitmap(this.bitmap, (Rect) null, this.dst, this.paint);
+            });
         }
     }
 
-    static class Block {
-        short[] data = new short[8192];
-        int n;
-
-        Block() {
-        }
+    @Override
+    public String localize(String arabic, String english) {
+        return l(arabic, english);
     }
 
-    class Speaker extends Thread {
-        final ArrayBlockingQueue<Block> free = new ArrayBlockingQueue<>(6);
-        final ArrayBlockingQueue<Block> queue = new ArrayBlockingQueue<>(5);
-        final int rate;
-        volatile boolean stop;
+    @Override
+    public int currentMask() {
+        return this.mask;
+    }
 
-        Speaker(int i) {
-            this.rate = i;
-            for (int i2 = 0; i2 < 6; i2++) {
-                this.free.offer(new Block());
-            }
+    @Override
+    public boolean finishAvailable() {
+        return this.fin;
+    }
+
+    @Override
+    public boolean finishMoveActive() {
+        return this.inMove;
+    }
+
+    @Override
+    public boolean isEditingLayout() {
+        return this.edit;
+    }
+
+    @Override
+    public void onMaskChanged(int mask) {
+        this.touchMask = mask;
+        updateCombinedMask();
+    }
+
+    @Override
+    public void onQuickSave() {
+        quick(true);
+    }
+
+    @Override
+    public void onQuickLoad() {
+        quick(false);
+    }
+
+    @Override
+    public void onOpenMenu() {
+        home();
+    }
+
+    @Override
+    public void onFinishButton() {
+        finishes();
+    }
+
+    @Override
+    public void onSaveLayout() {
+        saveLayout();
+    }
+
+    @Override
+    public boolean isPaused() {
+        return this.paused;
+    }
+
+    @Override
+    public boolean isMenuOpen() {
+        return this.menu;
+    }
+
+    @Override
+    public boolean isMuted() {
+        return this.mute;
+    }
+
+    @Override
+    public boolean isEditingControls() {
+        return this.edit;
+    }
+
+    @Override
+    public boolean isQuitting() {
+        return this.quit;
+    }
+
+    @Override
+    public float volume() {
+        return this.volume;
+    }
+
+    private File prepareRom() throws IOException {
+        File destination = new File(getFilesDir(), "classic5125.md");
+        if (destination.isFile() && destination.length() == ROM_SIZE) {
+            return destination;
         }
-
-        void send(short[] sArr, int i) {
-            Block blockPoll;
-            if (i <= 0 || Arena.this.mute || (blockPoll = this.free.poll()) == null) {
-                return;
-            }
-            blockPoll.n = i;
-            System.arraycopy(sArr, 0, blockPoll.data, 0, i);
-            if (this.queue.offer(blockPoll)) {
-                return;
-            }
-            this.free.offer(blockPoll);
-        }
-
-        void release(AudioTrack audioTrack) {
-            if (audioTrack != null) {
-                try {
-                    audioTrack.release();
-                } catch (Exception e) {
+        for (String asset : getAssets().list("")) {
+            if ("game.bin".equals(asset)) {
+                try (InputStream input = getAssets().open("game.bin")) {
+                    return installRom(input);
                 }
             }
         }
+        return null;
+    }
 
-        /* JADX WARN: Code duplicated, block: B:77:0x00e4 A[Catch: all -> 0x00ee, TRY_ENTER, TryCatch #8 {all -> 0x00ee, blocks: (B:4:0x0007, B:6:0x000b, B:77:0x00e4, B:78:0x00e9, B:49:0x00a0, B:58:0x00b9), top: B:90:0x0007 }] */
-        @Override // java.lang.Thread, java.lang.Runnable
-        public void run() {
-            try {
-                runAudioLoop();
-            } catch (Throwable throwable) {
-                Log.e("Arena", "audio", throwable);
+    private void reportRomMissing() {
+        runOnUiThread(() -> {
+            this.romMissing = true;
+            this.startupError = null;
+            this.startupDiagnostic = null;
+            if (!this.destroyed) {
+                home();
             }
+        });
+    }
+
+    private void reportStartupFailure(Throwable error) {
+        Log.e("Arena", "Emulator startup failed", error);
+        if (this.destroyed) {
+            return;
         }
-
-        private void runAudioLoop() throws Throwable {
-            AudioTrack audioTrack;
-            Throwable th;
-            Block blockPoll;
-            Throwable th2;
-            Process.setThreadPriority(-16);
-            loop0: while (true) {
-                audioTrack = null;
-                while (!this.stop && !Arena.this.quit) {
-                    try {
-                        try {
-                            blockPoll = this.queue.poll(80L, TimeUnit.MILLISECONDS);
-                            if (blockPoll != null) {
-                                try {
-                                    try {
-                                        if (!Arena.this.paused && !Arena.this.menu && !Arena.this.mute && !Arena.this.edit) {
-                                            if (audioTrack == null) {
-                                                int i = this.rate;
-                                                AudioTrack audioTrack2 = new AudioTrack(3, i, 12, 2, Math.max(8192, AudioTrack.getMinBufferSize(i, 12, 2)), 1);
-                                                try {
-                                                    if (audioTrack2.getState() != 1) {
-                                                        throw new IOException("AudioTrack");
-                                                    }
-                                                    audioTrack = audioTrack2;
-                                                } catch (Exception e) {
-                                                    audioTrack = audioTrack2;
-                                                    release(audioTrack);
-                                                    try {
-                                                        SystemClock.sleep(50L);
-                                                        if (blockPoll != null) {
-                                                            try {
-                                                                this.free.offer(blockPoll);
-                                                            } catch (Throwable th3) {
-                                                                audioTrack = null;
-                                                                th = th3;
-                                                                release(audioTrack);
-                                                                throw th;
-                                                            }
-                                                        }
-                                                    } catch (Throwable th4) {
-                                                        th = th4;
-                                                        audioTrack = null;
-                                                        th2 = th;
-                                                        if (blockPoll != null) {
-                                                            this.free.offer(blockPoll);
-                                                        }
-                                                        throw th2;
-                                                    }
-                                                } catch (Throwable th5) {
-                                                    th2 = th5;
-                                                    audioTrack = audioTrack2;
-                                                }
-                                            }
-                                            if (audioTrack.getPlayState() != 3) {
-                                                audioTrack.play();
-                                            }
-                                            int i2 = 0;
-                                            while (i2 < blockPoll.n && !this.stop && !Arena.this.quit) {
-                                                int iWrite = audioTrack.write(blockPoll.data, i2, blockPoll.n - i2);
-                                                if (iWrite <= 0) {
-                                                    throw new IOException("Audio output");
-                                                }
-                                                i2 += iWrite;
-                                                if (blockPoll != null) {
-                                                    this.free.offer(blockPoll);
-                                                }
-                                                throw th2;
-                                            }
-                                            if (blockPoll != null) {
-                                                this.free.offer(blockPoll);
-                                            }
-                                        }
-                                    } catch (Throwable th6) {
-                                        th2 = th6;
-                                    }
-                                } catch (Exception e2) {
-                                }
-                            }
-                            if (audioTrack != null && audioTrack.getPlayState() == 3) {
-                                audioTrack.pause();
-                                audioTrack.flush();
-                            }
-                            if (blockPoll != null) {
-                                this.free.offer(blockPoll);
-                            }
-                        } catch (Exception e3) {
-                            blockPoll = null;
-                        } catch (Throwable th7) {
-                            th = th7;
-                            blockPoll = null;
-                            th2 = th;
-                        }
-                    } catch (Throwable th8) {
-                        th = th8;
-                    }
-                }
+        runOnUiThread(() -> {
+            if (this.destroyed) {
+                return;
             }
-            release(audioTrack);
+            this.startupError = l("تعذّر تشغيل المحاكي. راجع ملف اللعبة ومكتبات الجهاز.", "The emulator could not start. Check the game file and device libraries.");
+            StringBuilder details = new StringBuilder();
+            Throwable cause = error;
+            int depth = 0;
+            while (cause != null && depth < 5) {
+                if (depth > 0) {
+                    details.append("\nCaused by: ");
+                }
+                details.append(cause.getClass().getName());
+                if (cause.getMessage() != null) {
+                    details.append(": ").append(cause.getMessage());
+                }
+                cause = cause.getCause();
+                depth++;
+            }
+            this.startupDiagnostic = details
+                    + "\nAndroid API: " + Build.VERSION.SDK_INT
+                    + "\nDevice: " + Build.MANUFACTURER + " " + Build.MODEL
+                    + "\nSupported ABIs: " + Arrays.toString(Build.SUPPORTED_ABIS);
+            this.romMissing = false;
+            this.started = false;
+            home();
+        });
+    }
+
+    private void copyStartupDiagnostics() {
+        String details = this.startupDiagnostic;
+        if (details == null || details.trim().isEmpty()) {
+            details = l("ما في تفاصيل خطأ متاحة حالياً.", "No startup diagnostics are available yet.");
+        }
+        ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (clipboard != null) {
+            clipboard.setPrimaryClip(ClipData.newPlainText("Arena startup diagnostics", details));
+            toast(l("تم نسخ تفاصيل التشغيل", "Startup diagnostics copied"));
+        } else {
+            toast(l("تعذّر الوصول إلى الحافظة", "Could not access the clipboard"));
         }
     }
 
     void loop() {
-        Throwable th;
-        Speaker speaker = null;
-        boolean z = false;
+        AudioOutput audioOutput = null;
+        boolean coreStarted = false;
         try {
-            try {
-                File file = new File(getFilesDir(), "classic5125.md");
-                if (file.length() != 10485760) {
-                    try {
-                        InputStream inputStreamOpen = getAssets().open("game.bin");
-                        try {
-                            FileOutputStream fileOutputStream = new FileOutputStream(file);
-                            try {
-                                byte[] bArr = new byte[65536];
-                                while (true) {
-                                    int i = inputStreamOpen.read(bArr);
-                                    if (i <= 0) {
-                                        break;
-                                    } else {
-                                        fileOutputStream.write(bArr, 0, i);
-                                    }
-                                    if (th == null) {
-                                        th = th;
-                                    } else if (th != th) {
-                                        try {
-                                            th.addSuppressed(th);
-                                        } catch (Throwable th2) {
-                                            th = th2;
-                                            if (th == null) {
-                                                throw th;
-                                            }
-                                            if (th == th) {
-                                                throw th;
-                                            }
-                                            th.addSuppressed(th);
-                                            throw th;
-                                        }
-                                    }
-                                    if (inputStreamOpen == null) {
-                                        throw th;
-                                    }
-                                    inputStreamOpen.close();
-                                    throw th;
-                                }
-                                fileOutputStream.close();
-                                if (inputStreamOpen != null) {
-                                    inputStreamOpen.close();
-                                }
-                            } catch (Throwable th3) {
-                                th = th3;
-                                try {
-                                    fileOutputStream.close();
-                                    throw th;
-                                } catch (Throwable th4) {
-                                    th = th4;
-                                }
-                            }
-                        } catch (Throwable th5) {
-                            th = th5;
-                            th = null;
-                        }
-                    } catch (Throwable th6) {
-                        th = th6;
-                        th = null;
-                    }
-                }
-                int iInit = init(file.getAbsolutePath());
-                if (iInit != 0) {
-                    try {
-                        Speaker speaker2 = new Speaker(iInit);
-                        try {
-                            speaker2.start();
-                            short[] sArr = new short[8192];
-                            this.ready = true;
-                            runOnUiThread(new Arena$$ExternalSyntheticLambda26(this));
-                            long j = 0;
-                            int i2 = 0;
-                            while (!this.quit) {
-                                if (this.paused) {
-                                    Thread.sleep(40L);
-                                    j = 0;
-                                } else {
-                                    while (true) {
-                                        Runnable runnablePoll = this.jobs.poll();
-                                        if (runnablePoll == null) {
-                                            break;
-                                        }
-                                        runnablePoll.run();
-                                        j = 0;
-                                        i2 = 0;
-                                    }
-                                    if (this.menu || this.edit) {
-                                        Thread.sleep(12L);
-                                        j = 0;
-                                    } else {
-                                        int i3 = this.action;
-                                        this.action = -1;
-                                        int iStep = step(this.mask, this.flags, i3, sArr);
-                                        if ((131072 & iStep) != 0) {
-                                            i2 = 105;
-                                        } else if (i2 > 0) {
-                                            i2--;
-                                        }
-                                        boolean z2 = (iStep & 65536) != 0 || i2 > 0;
-                                        boolean z3 = i2 > 0;
-                                        if (this.fin != z2 || this.inMove != z3) {
-                                            this.fin = z2;
-                                            this.inMove = z3;
-                                            this.pad.postInvalidateOnAnimation();
-                                        }
-                                        int i4 = iStep & 65535;
-                                        speaker2.send(sArr, i4);
-                                        long jNanoTime = System.nanoTime();
-                                        if (j == 0 || jNanoTime - j > 80000000) {
-                                            j = jNanoTime;
-                                        }
-                                        if (jNanoTime - j < 18000000) {
-                                            this.screen.send();
-                                        }
-                                        j += i4 > 0 ? (((long) i4) * 500000000) / ((long) iInit) : 16700000L;
-                                        long jNanoTime2 = j - System.nanoTime();
-                                        if (jNanoTime2 > 0) {
-                                            LockSupport.parkNanos(jNanoTime2);
-                                        }
-                                    }
-                                }
-                            }
-                            speaker2.stop = true;
-                        } catch (Exception e) {
-                            e = e;
-                            speaker = speaker2;
-                            z = true;
-                            Log.e("Arena", "play", e);
-                            toast(String.valueOf(l("تعذّر تشغيل المحاكي", "Emulation failed")) + " " + e.getMessage());
-                            if (speaker != null) {
-                                speaker.stop = true;
-                            }
-                            if (!z) {
-                                return;
-                            }
-                        } catch (Throwable th7) {
-                            th = th7;
-                            speaker = speaker2;
-                            z = true;
-                            if (speaker != null) {
-                                speaker.stop = true;
-                            }
-                            if (z) {
-                                closeCore();
-                            }
-                            throw th;
-                        }
-                    } catch (Exception e2) {
-                        e = e2;
-                    } catch (Throwable th8) {
-                        th = th8;
-                    }
-                    closeCore();
-                    return;
-                }
-                throw new IOException("ROM");
-            } catch (Throwable th9) {
-                th = th9;
+            if (nativeLoadFailure != null) {
+                throw new IOException("Native libraries could not be loaded", nativeLoadFailure);
             }
-        } catch (Exception e3) {
-            e = e3;
+            File rom = prepareRom();
+            if (rom == null) {
+                reportRomMissing();
+                return;
+            }
+            if (rom.length() != ROM_SIZE) {
+                throw new IOException("ROM has an unexpected size");
+            }
+            int sampleRate = init(rom.getAbsolutePath());
+            if (sampleRate <= 0) {
+                throw new IOException("Native core rejected the selected ROM");
+            }
+            coreStarted = true;
+            if (this.destroyed || this.quit) {
+                return;
+            }
+            audioOutput = new AudioOutput(sampleRate, this);
+            audioOutput.start();
+            short[] samples = new short[8192];
+            this.ready = true;
+            runOnUiThread(this::refreshHomeIfShowing);
+            long nextFrame = 0;
+            int finishCountdown = 0;
+            while (!this.quit) {
+                if (this.paused) {
+                    Thread.sleep(40L);
+                    nextFrame = 0;
+                    continue;
+                }
+                Runnable job;
+                while ((job = this.jobs.poll()) != null) {
+                    job.run();
+                    nextFrame = 0;
+                    finishCountdown = 0;
+                }
+                if (this.menu || this.edit) {
+                    Thread.sleep(12L);
+                    nextFrame = 0;
+                    continue;
+                }
+                int currentAction = this.action;
+                this.action = -1;
+                int result = step(this.mask, this.flags, currentAction, samples);
+                if ((result & 131072) != 0) {
+                    finishCountdown = 105;
+                } else if (finishCountdown > 0) {
+                    finishCountdown--;
+                }
+                boolean showFinish = (result & 65536) != 0 || finishCountdown > 0;
+                boolean inFinishMove = finishCountdown > 0;
+                if (this.fin != showFinish || this.inMove != inFinishMove) {
+                    this.fin = showFinish;
+                    this.inMove = inFinishMove;
+                    this.pad.postInvalidateOnAnimation();
+                }
+                int audioLength = result & 65535;
+                audioOutput.send(samples, audioLength);
+                long now = System.nanoTime();
+                if (nextFrame == 0 || now - nextFrame > 80_000_000L) {
+                    nextFrame = now;
+                }
+                if (now - nextFrame < 18_000_000L) {
+                    this.screen.send();
+                }
+                nextFrame += audioLength > 0 ? (((long) audioLength) * 500_000_000L) / sampleRate : 16_700_000L;
+                long delay = nextFrame - System.nanoTime();
+                if (delay > 0) {
+                    LockSupport.parkNanos(delay);
+                }
+            }
+        } catch (InterruptedException error) {
+            if (!this.quit) {
+                Thread.currentThread().interrupt();
+                reportStartupFailure(error);
+            }
+        } catch (Exception | LinkageError error) {
+            if (!this.quit) {
+                reportStartupFailure(error);
+            }
+        } finally {
+            this.ready = false;
+            if (audioOutput != null) {
+                audioOutput.requestStop();
+                try {
+                    audioOutput.join(300L);
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            if (coreStarted) {
+                try {
+                    closeCore();
+                } catch (RuntimeException | LinkageError error) {
+                    Log.e("Arena", "Could not close native core", error);
+                }
+            }
         }
     }
 
-    /* JADX INFO: renamed from: lambda$2$iq-alawi-trilogy-Arena, reason: not valid java name */
-    /* synthetic */ void m5lambda$2$iqalawitrilogyArena() {
-        if (this.atHome) {
+    private void refreshHomeIfShowing() {
+        if (!this.destroyed && !isFinishing() && this.atHome) {
             home();
         }
     }
 
     void play() {
         if (this.ready) {
+            clearInput();
             this.atHome = false;
             this.started = true;
             View view = this.panel;
@@ -568,37 +1038,44 @@ public class Arena extends Activity {
             }
             this.panel = null;
             this.pad.setVisibility(0);
-            this.mask = 0;
             this.menu = false;
+            this.pageKind = "game";
             immersive();
         }
     }
 
     void launch(int i) {
         if (this.ready) {
-            this.jobs.add(new Arena$$ExternalSyntheticLambda28(this, i));
+            this.jobs.add(() -> m16lambda$3$iqalawitrilogyArena(i));
             play();
         }
     }
 
     void quick(boolean z) {
         if (this.ready) {
-            this.jobs.add(new Arena$$ExternalSyntheticLambda1(this, z, new File(getFilesDir(), "temp"), new File(getFilesDir(), "classic-slot" + this.slot)));
+            File temporary = new File(getFilesDir(), "classic-slot" + this.slot + ".tmp");
+            File slotFile = new File(getFilesDir(), "classic-slot" + this.slot);
+            this.jobs.add(() -> processState(z, temporary, slotFile));
         }
     }
 
-    /* JADX INFO: renamed from: lambda$4$iq-alawi-trilogy-Arena, reason: not valid java name */
-    /* synthetic */ void m18lambda$4$iqalawitrilogyArena(boolean z, File file, File file2) {
+    private void processState(boolean save, File temporary, File slotFile) {
         String str;
         String str2;
-        boolean zState = state((z ? file : file2).getPath(), z);
-        if (z && zState) {
-            zState = file.renameTo(file2);
+        if (save) {
+            temporary.delete();
         }
-        if (!zState) {
+        boolean success = state((save ? temporary : slotFile).getPath(), save);
+        if (save && success) {
+            success = replaceFile(temporary, slotFile);
+            if (!success) {
+                temporary.delete();
+            }
+        }
+        if (!success) {
             str = "تعذّرت العملية، تحقق من خانة الحفظ";
             str2 = "Check save slot";
-        } else if (z) {
+        } else if (save) {
             str = "تم الحفظ";
             str2 = "Saved";
         } else {
@@ -606,15 +1083,19 @@ public class Arena extends Activity {
             str2 = "Restored";
         }
         toast(l(str, str2));
-        if (!zState || z) {
+        if (success && save && "saves".equals(this.pageKind)) {
+            runOnUiThread(this::saves);
+        }
+        if (!success || save) {
             return;
         }
-        runOnUiThread(new Arena$$ExternalSyntheticLambda8(this));
+        runOnUiThread(this::play);
     }
 
     void page(String str) {
         this.menu = true;
-        this.mask = 0;
+        this.pageKind = "other";
+        clearInput();
         this.atHome = false;
         this.pad.setVisibility(4);
         View view = this.panel;
@@ -626,10 +1107,12 @@ public class Arena extends Activity {
         linearLayout.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{-13498103, -15659500, -16448250}));
         linearLayout.setPadding(dp(12), dp(8), dp(12), dp(8));
         ImageView imageView = new ImageView(this);
-        imageView.setImageResource(R.drawable.cover);
+        imageView.setImageResource(R.drawable.menu_art);
         imageView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        imageView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         linearLayout.addView(imageView, new LinearLayout.LayoutParams(0, -1, 0.36f));
         ScrollView scrollView = new ScrollView(this);
+        scrollView.setFillViewport(true);
         linearLayout.addView(scrollView, new LinearLayout.LayoutParams(0, -1, 0.64f));
         LinearLayout linearLayout2 = new LinearLayout(this);
         this.list = linearLayout2;
@@ -648,6 +1131,7 @@ public class Arena extends Activity {
         textView.setText(str);
         textView.setTextSize(i);
         textView.setPadding(6, dp(6), 6, dp(6));
+        textView.setContentDescription(str);
         this.list.addView(textView);
     }
 
@@ -661,95 +1145,181 @@ public class Arena extends Activity {
         button.setAllCaps(false);
         button.setTextSize(16.0f);
         button.setTextColor(-4655);
-        button.setMinHeight(dp(46));
+        button.setContentDescription(str);
+        button.setMinHeight(dp(48));
         GradientDrawable gradientDrawable = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{-9954536, -13497589});
         gradientDrawable.setStroke(dp(1), -4950215);
         gradientDrawable.setCornerRadius(dp(7));
         button.setBackground(new RippleDrawable(ColorStateList.valueOf(1728034867), gradientDrawable, null));
-        button.setOnClickListener(new Arena$$ExternalSyntheticLambda0(runnable));
+        button.setOnClickListener(view -> runnable.run());
         LinearLayout.LayoutParams layoutParams = new LinearLayout.LayoutParams(-1, -2);
         layoutParams.topMargin = dp(5);
         this.list.addView(button, layoutParams);
     }
 
     void back() {
-        btn(l("القائمة الرئيسية", "Main menu"), new Arena$$ExternalSyntheticLambda17(this));
+        btn(l("القائمة الرئيسية", "Main menu"), this::home);
     }
 
     void home() {
         page("ULTIMATE MORTAL KOMBAT\nTRILOGY   •   2026");
         this.atHome = true;
         note(l("إعداد و تطوير المهندس عصام العلوي", "Prepared and developed by Eng. Issam Al Alawi"));
+        note(l("تطوير وصيانة تعديلات أندرويد: محمد جمال نعمه", "Android modifications maintained by محمد جمال نعمه"));
         if (this.started) {
-            btn(l("متابعة القتال", "Resume"), new Arena$$ExternalSyntheticLambda8(this));
+            btn(l("متابعة القتال", "Resume"), this::play);
         }
         if (this.ready) {
-            btn(l("بدء اللعبة", "Start game"), new Arena$$ExternalSyntheticLambda9(this));
-            btn(l("الأسرار والمقاطع والموسيقى", "Secrets, scenes & music"), new Arena$$ExternalSyntheticLambda10(this));
-            btn(l("الغش والفنش التلقائي", "Cheats & auto finish"), new Arena$$ExternalSyntheticLambda11(this));
-            btn(l("الصوت والتحكم", "Audio & controls"), new Arena$$ExternalSyntheticLambda12(this));
-            btn(l("الحفظ والاستعادة", "Save & restore"), new Arena$$ExternalSyntheticLambda13(this));
+            btn(l("بدء اللعبة", "Start game"), this::launchDefault);
+            btn(l("الأسرار والمقاطع والموسيقى", "Secrets, scenes & music"), this::extras);
+            btn(l("دليل حركات المقاتلين", "Fighter move guide"), this::moveGuide);
+            btn(l("الغش والفنش التلقائي", "Cheats & auto finish"), this::cheats);
+            btn(l("الصوت والتحكم", "Audio & controls"), this::settings);
+            btn(l("الحفظ والاستعادة", "Save & restore"), this::saves);
+        } else if (this.importingRom) {
+            note(l("جارٍ نسخ ملف اللعبة إلى ذاكرة التطبيق…", "Copying game file into app storage…"));
+        } else if (this.romMissing) {
+            note(l("اختَر ملف لعبة تملكه حتى يبدأ المحاكي.", "Select a game file you own to start the emulator."));
+            btn(l("اختيار ملف اللعبة", "Choose game file"), this::chooseRom);
         } else {
-            note(l("جارٍ تجهيز المحاكي…", "Starting emulator…"));
+            note(this.startupError == null ? l("جارٍ تجهيز المحاكي…", "Starting emulator…") : this.startupError);
+            if (this.startupError != null) {
+                btn(l("نسخ تفاصيل الخطأ", "Copy diagnostics"), this::copyStartupDiagnostics);
+                if (nativeLoadFailure == null) {
+                    btn(l("اختيار ملف لعبة آخر", "Choose another game file"), this::chooseRom);
+                }
+            }
         }
-        btn(this.ar ? "English" : "العربية", new Arena$$ExternalSyntheticLambda14(this));
-        btn(l("الإهداء وفريق التطوير", "Dedication & credits"), new Arena$$ExternalSyntheticLambda15(this));
-        btn(l("خروج", "Exit"), new Arena$$ExternalSyntheticLambda16(this));
+        btn(this.ar ? "English" : "العربية", this::toggleLanguage);
+        btn(l("الإهداء وفريق التطوير", "Dedication & credits"), this::credits);
+        btn(l("خروج", "Exit"), this::finish);
     }
 
-    /* JADX INFO: renamed from: lambda$9$iq-alawi-trilogy-Arena, reason: not valid java name */
-    /* synthetic */ void m19lambda$9$iqalawitrilogyArena() {
+    private void launchDefault() {
         launch(0);
     }
 
-    /* JADX INFO: renamed from: lambda$14$iq-alawi-trilogy-Arena, reason: not valid java name */
-    /* synthetic */ void m1lambda$14$iqalawitrilogyArena() {
+    private void toggleLanguage() {
         this.ar = !this.ar;
         this.pref.edit().putBoolean("ar", this.ar).apply();
+        this.pad.refreshAccessibilityDescription();
         home();
     }
 
     void extras() {
         page(l("خزنة الأسرار", "The vault"));
         note(l("هذه الاختصارات تعيد تشغيل اللعبة. احفظ مباراتك أولاً.", "These shortcuts restart the game. Save your match first."));
-        btn(l("القائمة المفتوحة • الأسرار والأكواد", "Unlocked main menu"), new Arena$$ExternalSyntheticLambda2(this));
-        btn(l("اختبار الصوت والموسيقى", "Sound test & music"), new Arena$$ExternalSyntheticLambda3(this));
+        btn(l("القائمة المفتوحة • الأسرار والأكواد", "Unlocked main menu"), () -> launch(-1));
+        btn(l("اختبار الصوت والموسيقى", "Sound test & music"), () -> launch(2));
         note(l("غيّر الرقم بالأسهم، واضغط A للتشغيل أو B لاستئناف الموسيقى. تشمل القائمة المؤثرات.", "Choose a number with the arrows. A plays sound, B resumes music. Includes effects."));
-        btn(l("المقدمة السينمائية", "Opening sequence"), new Arena$$ExternalSyntheticLambda4(this));
-        btn(l("خيارات اللعبة وعرض الأكواد", "Options & code demo"), new Arena$$ExternalSyntheticLambda5(this));
-        btn(l("الأسرار • الوقت وشاشة الفوز", "Secrets • timer & win screen"), new Arena$$ExternalSyntheticLambda6(this));
-        btn(l("أكواد الإنهاء والجوائز", "Killer codes & prizes"), new Arena$$ExternalSyntheticLambda7(this));
+        btn(l("المقدمة السينمائية", "Opening sequence"), () -> launch(-2));
+        btn(l("خيارات اللعبة وعرض الأكواد", "Options & code demo"), () -> launch(1));
+        btn(l("الأسرار • الوقت وشاشة الفوز", "Secrets • timer & win screen"), () -> launch(3));
+        btn(l("أكواد الإنهاء والجوائز", "Killer codes & prizes"), () -> launch(4));
         back();
     }
 
-    /* JADX INFO: renamed from: lambda$17$iq-alawi-trilogy-Arena, reason: not valid java name */
-    /* synthetic */ void m2lambda$17$iqalawitrilogyArena() {
-        launch(-1);
+    private LinkedHashMap<String, String> readMoveSections() throws IOException {
+        LinkedHashMap<String, String> sections = new LinkedHashMap<>();
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(getAssets().open("moves"), StandardCharsets.UTF_8))) {
+            String currentFighter = null;
+            StringBuilder section = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) {
+                String trimmed = line.trim();
+                if (trimmed.matches("[A-Z0-9][A-Z0-9 _-]*:") && !trimmed.startsWith("SPECIAL MOVES")) {
+                    if (currentFighter != null) {
+                        sections.put(currentFighter, section.toString().trim());
+                    }
+                    currentFighter = trimmed.substring(0, trimmed.length() - 1).trim();
+                    section.setLength(0);
+                } else if (currentFighter != null) {
+                    section.append(line).append('\n');
+                }
+            }
+            if (currentFighter != null) {
+                sections.put(currentFighter, section.toString().trim());
+            }
+        }
+        return sections;
     }
 
-    /* JADX INFO: renamed from: lambda$18$iq-alawi-trilogy-Arena, reason: not valid java name */
-    /* synthetic */ void m3lambda$18$iqalawitrilogyArena() {
-        launch(2);
+    private void moveGuide() {
+        page(l("دليل حركات المقاتلين", "Fighter move guide"));
+        LinkedHashMap<String, String> sections;
+        try {
+            sections = readMoveSections();
+        } catch (IOException error) {
+            note(l("ملف الحركات غير متوفر.", "The moves file is not available."));
+            back();
+            return;
+        }
+        if (sections.isEmpty()) {
+            note(l("ما لقينا حركات داخل الملف.", "No fighter moves were found in the file."));
+            back();
+            return;
+        }
+        EditText search = new EditText(this);
+        search.setSingleLine(true);
+        search.setHint(l("ابحث عن مقاتل", "Search fighters"));
+        search.setContentDescription(l("بحث عن مقاتل", "Search for a fighter"));
+        this.list.addView(search, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout results = new LinearLayout(this);
+        results.setOrientation(LinearLayout.VERTICAL);
+        this.list.addView(results, new LinearLayout.LayoutParams(-1, -2));
+        renderMoveResults(results, sections, "");
+        search.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence text, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence text, int start, int before, int count) {
+                renderMoveResults(results, sections, text.toString());
+            }
+
+            @Override
+            public void afterTextChanged(Editable text) {
+            }
+        });
+        back();
     }
 
-    /* JADX INFO: renamed from: lambda$19$iq-alawi-trilogy-Arena, reason: not valid java name */
-    /* synthetic */ void m4lambda$19$iqalawitrilogyArena() {
-        launch(-2);
+    private void renderMoveResults(LinearLayout results, Map<String, String> sections, String query) {
+        results.removeAllViews();
+        String filter = query.trim().toLowerCase(Locale.ROOT);
+        int matches = 0;
+        for (Map.Entry<String, String> entry : sections.entrySet()) {
+            if (!entry.getKey().toLowerCase(Locale.ROOT).contains(filter)) {
+                continue;
+            }
+            matches++;
+            Button fighter = new Button(this);
+            fighter.setAllCaps(false);
+            fighter.setText(entry.getKey());
+            fighter.setMinHeight(dp(46));
+            fighter.setOnClickListener(view -> showMoveSection(entry.getKey(), entry.getValue()));
+            results.addView(fighter, new LinearLayout.LayoutParams(-1, -2));
+        }
+        if (matches == 0) {
+            TextView empty = new TextView(this);
+            empty.setGravity(17);
+            empty.setPadding(dp(8), dp(16), dp(8), dp(16));
+            empty.setText(l("ما لقينا مقاتل بهالاسم.", "No fighter matches that name."));
+            results.addView(empty, new LinearLayout.LayoutParams(-1, -2));
+        }
     }
 
-    /* JADX INFO: renamed from: lambda$20$iq-alawi-trilogy-Arena, reason: not valid java name */
-    /* synthetic */ void m6lambda$20$iqalawitrilogyArena() {
-        launch(1);
-    }
-
-    /* JADX INFO: renamed from: lambda$21$iq-alawi-trilogy-Arena, reason: not valid java name */
-    /* synthetic */ void m7lambda$21$iqalawitrilogyArena() {
-        launch(3);
-    }
-
-    /* JADX INFO: renamed from: lambda$22$iq-alawi-trilogy-Arena, reason: not valid java name */
-    /* synthetic */ void m8lambda$22$iqalawitrilogyArena() {
-        launch(4);
+    private void showMoveSection(String fighter, String moves) {
+        page(fighter);
+        TextView content = new TextView(this);
+        content.setText(moves);
+        content.setTextColor(-1);
+        content.setTextSize(16.0f);
+        content.setPadding(dp(12), dp(10), dp(12), dp(14));
+        content.setTextIsSelectable(true);
+        this.list.addView(content, new LinearLayout.LayoutParams(-1, -2));
+        back();
     }
 
     void cheats() {
@@ -778,56 +1348,55 @@ public class Arena extends Activity {
         String[] strArr = {str, str2, str3, str4, str5, str6};
         for (int i = 0; i < strArr.length; i++) {
             int i2 = 1 << i;
-            btn(String.valueOf((this.flags & i2) > 0 ? "◆  " : "◇  ") + strArr[i], new Arena$$ExternalSyntheticLambda27(this, i2));
+            btn(String.valueOf((this.flags & i2) > 0 ? "◆  " : "◇  ") + strArr[i], () -> toggleCheat(i2));
         }
         back();
     }
 
-    /* JADX INFO: renamed from: lambda$23$iq-alawi-trilogy-Arena, reason: not valid java name */
-    /* synthetic */ void m9lambda$23$iqalawitrilogyArena(int i) {
+    private void toggleCheat(int i) {
         this.flags = i ^ this.flags;
         this.pref.edit().putInt("flags", this.flags).apply();
         cheats();
     }
 
-    /* JADX INFO: renamed from: lambda$24$iq-alawi-trilogy-Arena, reason: not valid java name */
-    /* synthetic */ void m10lambda$24$iqalawitrilogyArena(int i) {
+    private void selectSlot(int i) {
         this.slot = i;
+        this.pref.edit().putInt("slot", i).apply();
         saves();
-    }
-
-    /* JADX INFO: renamed from: lambda$25$iq-alawi-trilogy-Arena, reason: not valid java name */
-    /* synthetic */ void m11lambda$25$iqalawitrilogyArena() {
-        quick(true);
-    }
-
-    /* JADX INFO: renamed from: lambda$26$iq-alawi-trilogy-Arena, reason: not valid java name */
-    /* synthetic */ void m12lambda$26$iqalawitrilogyArena() {
-        quick(false);
     }
 
     void saves() {
         page(l("خانات الحفظ", "Save slots"));
+        this.pageKind = "saves";
+        note(l("استورد ملف حفظ من نسخة متوافقة؛ الاستعادة تستخدم تنسيق المحاكي كما هو.", "Import a save from a compatible build; restore uses the emulator's existing state format."));
         int i = 0;
         while (i < 3) {
-            String str = "";
+            String detail = "";
             int i2 = i + 1;
-            StringBuilder sbAppend = new StringBuilder(String.valueOf(this.slot == i ? "◆ " : "")).append(l("خانة ", "Slot ")).append(i2);
-            if (new File(getFilesDir(), "classic-slot" + i).exists()) {
-                str = "  ●";
+            StringBuilder sbAppend = new StringBuilder(String.valueOf(this.slot == i ? "◆ " : "")).append(slotName(i));
+            File save = slotFile(i);
+            if (save.isFile()) {
+                Locale locale = this.ar ? new Locale("ar") : Locale.US;
+                String time = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT, locale).format(new Date(save.lastModified()));
+                detail = "  • " + time;
+            } else {
+                detail = "  • " + l("فارغة", "Empty");
             }
-            btn(sbAppend.append(str).toString(), new Arena$$ExternalSyntheticLambda18(this, i));
+            int selectedSlot = i;
+            btn(sbAppend.append(detail).toString(), () -> selectSlot(selectedSlot));
             i = i2;
         }
         if (this.started) {
-            btn(l("حفظ الآن", "Save now"), new Arena$$ExternalSyntheticLambda19(this));
+            btn(l("حفظ الآن", "Save now"), () -> quick(true));
         }
-        btn(l("استعادة", "Restore"), new Arena$$ExternalSyntheticLambda20(this));
+        btn(l("استعادة", "Restore"), () -> quick(false));
+        btn(l("إعادة تسمية الخانة المحددة", "Rename selected slot"), this::renameSelectedSlot);
+        btn(l("استيراد ملف إلى الخانة المحددة", "Import file into selected slot"), this::requestSaveImport);
+        btn(l("تصدير الخانة المحددة", "Export selected slot"), this::requestSaveExport);
         back();
     }
 
-    /* JADX INFO: renamed from: lambda$27$iq-alawi-trilogy-Arena, reason: not valid java name */
-    /* synthetic */ void m13lambda$27$iqalawitrilogyArena() {
+    private void toggleMute() {
         this.mute = !this.mute;
         this.pref.edit().putBoolean("mute", this.mute).apply();
         settings();
@@ -838,6 +1407,7 @@ public class Arena extends Activity {
         String str2;
         page(l("الصوت والتحكم", "Audio & controls"));
         note(l("↑✦ لكمة صاعدة • ↶ ركلة خلفية بحسب آخر اتجاه • يظهر الفنش عند الفوز", "↑✦ Uppercut • ↶ Back kick using last direction • Finish appears on victory"));
+        note(l("تقدر توصل يد تحكم USB أو Bluetooth.", "USB and Bluetooth gamepads are supported."));
         if (this.mute) {
             str = "الصوت متوقف";
             str2 = "Sound off";
@@ -845,21 +1415,62 @@ public class Arena extends Activity {
             str = "الصوت يعمل";
             str2 = "Sound on";
         }
-        btn(l(str, str2), new Arena$$ExternalSyntheticLambda21(this));
-        btn(l("تغيير أماكن الأزرار", "Move controls"), new Arena$$ExternalSyntheticLambda22(this));
-        btn(l("إعادة توزيع الأزرار الافتراضي", "Reset layout"), new Arena$$ExternalSyntheticLambda23(this));
+        btn(l(str, str2), this::toggleMute);
+        btn(l("مستوى الصوت: ", "Volume: ") + Math.round(this.volume * 100.0f) + "%", this::cycleVolume);
+        btn(l("تصغير أزرار التحكم", "Smaller controls"), () -> adjustButtonScale(-0.1f));
+        btn(l("تكبير أزرار التحكم", "Larger controls"), () -> adjustButtonScale(0.1f));
+        btn(l("شفافية الأزرار: ", "Button opacity: ") + Math.round(this.pad.opacity() * 100.0f) + "%", this::cycleButtonOpacity);
+        btn(l("أزرار كبيرة وواضحة", "Large, high-contrast controls"), this::highContrastControls);
+        btn(l("تغيير أماكن الأزرار", "Move controls"), this::editControls);
+        btn(l("إعادة توزيع الأزرار الافتراضي", "Reset layout"), this::resetControls);
+        btn(l("تخصيص أزرار يد التحكم", "Remap gamepad buttons"), this::remapGamepad);
+        btn(l("استعادة أزرار يد التحكم الافتراضية", "Reset gamepad buttons"), this::resetGamepadMappings);
         back();
     }
 
-    /* JADX INFO: renamed from: lambda$28$iq-alawi-trilogy-Arena, reason: not valid java name */
-    /* synthetic */ void m14lambda$28$iqalawitrilogyArena() {
+    private void cycleVolume() {
+        float next = this.volume >= 0.99f ? 0.0f : Math.min(1.0f, this.volume + 0.2f);
+        this.volume = next;
+        this.pref.edit().putFloat("volume", next).apply();
+        settings();
+    }
+
+    private void adjustButtonScale(float delta) {
+        float next = Math.max(0.65f, Math.min(1.75f, this.pad.scale() + delta));
+        this.pad.setScale(next);
+        this.pref.edit().putFloat("buttonScale", next).apply();
+        settings();
+    }
+
+    private void highContrastControls() {
+        this.pad.setScale(1.5f);
+        this.pad.setOpacity(1.0f);
+        this.pref.edit().putFloat("buttonScale", 1.5f).putFloat("buttonOpacity", 1.0f).apply();
+        settings();
+    }
+
+    private void cycleButtonOpacity() {
+        float[] values = {0.3f, 0.5f, 0.65f, 0.82f, 1.0f};
+        int next = 0;
+        for (int i = 0; i < values.length; i++) {
+            if (this.pad.opacity() < values[i] - 0.01f) {
+                next = i;
+                break;
+            }
+            next = (i + 1) % values.length;
+        }
+        this.pad.setOpacity(values[next]);
+        this.pref.edit().putFloat("buttonOpacity", values[next]).apply();
+        settings();
+    }
+
+    private void editControls() {
         this.edit = true;
         play();
         this.pad.invalidate();
     }
 
-    /* JADX INFO: renamed from: lambda$29$iq-alawi-trilogy-Arena, reason: not valid java name */
-    /* synthetic */ void m15lambda$29$iqalawitrilogyArena() {
+    private void resetControls() {
         this.pad.reset();
         saveLayout();
     }
@@ -867,9 +1478,7 @@ public class Arena extends Activity {
     void saveLayout() {
         this.edit = false;
         SharedPreferences.Editor editorEdit = this.pref.edit();
-        for (int i = 0; i < this.pad.x.length; i++) {
-            editorEdit.putFloat("x" + i, this.pad.x[i]).putFloat("y" + i, this.pad.y[i]);
-        }
+        this.pad.writeLayout(editorEdit);
         editorEdit.apply();
         settings();
     }
@@ -877,21 +1486,18 @@ public class Arena extends Activity {
     void credits() {
         page(l("إهداء", "Dedication"));
         note(l("إعداد و تطوير المهندس عصام العلوي\n\nإلى كل من تقاسم مع صديق ذراع التحكّم، وحفظ حركات مقاتله المفضّل عن ظهر قلب. هذه التجربة هدية لجميع محبّي السلسلة الكلاسيكية، لتعود تلك الجولات من جديد.", "Android edition by Eng. Issam Al Alawi\nFor everyone who shared a controller with a friend and learned a favorite fighter’s moves by heart. This edition is dedicated to all fans of the classic series."));
+        note(l("تطوير وصيانة تعديلات أندرويد: محمد جمال نعمه", "Android modifications maintained by محمد جمال نعمه"));
         note("UMKT h23 • KABAL_MK\nGenesis Plus GX • Eke-Eke / Charles MacDonald");
         back();
-        try {
-            BufferedReader bufferedReader = new BufferedReader(new InputStreamReader(getAssets().open("LICENSE.txt")));
+        try (BufferedReader bufferedReader = new BufferedReader(new InputStreamReader(getAssets().open("LICENSE.txt"), StandardCharsets.UTF_8))) {
             StringBuilder sb = new StringBuilder();
-            while (true) {
-                String line = bufferedReader.readLine();
-                if (line == null) {
-                    bufferedReader.close();
-                    label(sb.toString(), 12, -3355444);
-                    return;
-                }
+            String line;
+            while ((line = bufferedReader.readLine()) != null) {
                 sb.append(line).append("\n");
             }
-        } catch (Exception e) {
+            label(sb.toString(), 12, -3355444);
+        } catch (IOException error) {
+            note(l("تعذّرت قراءة ملف الترخيص.", "Could not read the license file."));
         }
     }
 
@@ -932,266 +1538,15 @@ public class Arena extends Activity {
         }
         String[] strArr = {str, str2, str3, str4, str5, str6, str7, str8, str9, str10};
         for (int i = 0; i < strArr.length; i++) {
-            btn(strArr[i], new Arena$$ExternalSyntheticLambda24(this, i));
+            int selectedFinish = i;
+            btn(strArr[i], () -> selectFinish(selectedFinish));
         }
-        btn(l("عودة", "Back"), new Arena$$ExternalSyntheticLambda8(this));
+        btn(l("عودة", "Back"), this::play);
     }
 
-    /* JADX INFO: renamed from: lambda$30$iq-alawi-trilogy-Arena, reason: not valid java name */
-    /* synthetic */ void m17lambda$30$iqalawitrilogyArena(int i) {
+    private void selectFinish(int i) {
         this.action = i;
         play();
     }
 
-    class Pad extends View {
-        int[] bits;
-        int drag;
-        float[] dx;
-        float[] dy;
-        boolean faceLeft;
-        Paint p;
-        float r;
-        float[] x;
-        float[] y;
-
-        Pad() {
-            super(Arena.this);
-            float[] fArr = {0.145f, 0.942f, 0.854f, 0.766f, 0.942f, 0.854f, 0.766f, 0.5f, 0.063f, 0.937f, 0.5f, 0.675f, 0.676f, 0.5f};
-            this.dx = fArr;
-            this.dy = new float[]{0.705f, 0.765f, 0.81f, 0.84f, 0.57f, 0.615f, 0.645f, 0.89f, 0.115f, 0.115f, 0.1f, 0.81f, 0.61f, 0.32f};
-            this.x = (float[]) fArr.clone();
-            this.y = (float[]) this.dy.clone();
-            this.bits = new int[]{0, 256, 1, 2, 2048, 512, 1024, 8, 0, 0, 0, 1056, 0, 0};
-            this.p = new Paint(3);
-            this.drag = -1;
-            int i = 0;
-            while (true) {
-                float[] fArr2 = this.x;
-                if (i >= fArr2.length) {
-                    this.p.setTypeface(Typeface.DEFAULT_BOLD);
-                    this.p.setTextAlign(Paint.Align.CENTER);
-                    return;
-                } else {
-                    fArr2[i] = Arena.this.pref.getFloat("x" + i, this.x[i]);
-                    this.y[i] = Arena.this.pref.getFloat("y" + i, this.y[i]);
-                    i++;
-                }
-            }
-        }
-
-        void reset() {
-            this.x = (float[]) this.dx.clone();
-            this.y = (float[]) this.dy.clone();
-        }
-
-        float rad(int i) {
-            float f;
-            float f2;
-            if (i == 0) {
-                f = this.r;
-                f2 = 2.55f;
-            } else {
-                if (i != 13) {
-                    return this.r;
-                }
-                f = this.r;
-                f2 = 1.4f;
-            }
-            return f * f2;
-        }
-
-        float px(int i) {
-            return Math.max(rad(i), Math.min(getWidth() - rad(i), this.x[i] * getWidth()));
-        }
-
-        float py(int i) {
-            return Math.max(rad(i), Math.min(getHeight() - rad(i), this.y[i] * getHeight()));
-        }
-
-        void circle(Canvas canvas, float f, float f2, float f3, boolean z, String str, int i) {
-            int i2;
-            this.p.setStyle(Paint.Style.FILL);
-            Paint paint = this.p;
-            if (z) {
-                i2 = -288460764;
-            } else if (i == 13) {
-                i2 = -290387438;
-            } else {
-                i2 = (i < 4 || i > 6) ? -1727002352 : -1350168817;
-            }
-            paint.setColor(i2);
-            canvas.drawCircle(f, f2, f3, this.p);
-            this.p.setStyle(Paint.Style.STROKE);
-            this.p.setStrokeWidth(2.0f);
-            this.p.setColor(-285820315);
-            canvas.drawCircle(f, f2, f3 - 2.0f, this.p);
-            this.p.setStyle(Paint.Style.FILL);
-            this.p.setColor(-4668);
-            this.p.setTextSize(Math.min(this.r * 0.83f, (f3 * 1.6f) / Math.max(1.0f, str.length() * 0.68f)));
-            canvas.drawText(str, f, f2 - ((this.p.ascent() + this.p.descent()) / 2.0f), this.p);
-        }
-
-        /* JADX WARN: Code duplicated, block: B:43:0x01db  */
-        @Override // android.view.View
-        protected void onDraw(Canvas canvas) {
-            Arena arena;
-            String str;
-            String str2;
-            boolean z;
-            this.r = Math.min(getHeight() * 0.083f, getWidth() * 0.041f);
-            String[] strArr = new String[14];
-            strArr[0] = "";
-            strArr[1] = "C";
-            strArr[2] = "B";
-            strArr[3] = "A";
-            strArr[4] = "Z";
-            strArr[5] = "Y";
-            strArr[6] = "X";
-            strArr[7] = "START";
-            strArr[8] = Arena.this.l("حفظ", "SAVE");
-            strArr[9] = Arena.this.l("تحميل", "LOAD");
-            strArr[10] = "☰";
-            strArr[11] = "↑✦";
-            strArr[12] = "↶";
-            if (Arena.this.inMove) {
-                arena = Arena.this;
-                str = "فنش ✦";
-                str2 = "FINISH ✦";
-            } else {
-                arena = Arena.this;
-                str = "فنش";
-                str2 = "FINISH";
-            }
-            strArr[13] = arena.l(str, str2);
-            for (int i = 0; i < this.x.length; i++) {
-                if (i != 13 || Arena.this.fin || Arena.this.edit) {
-                    float fPx = px(i);
-                    float fPy = py(i);
-                    float fRad = rad(i);
-                    if (i == this.drag) {
-                        z = true;
-                    } else {
-                        if (this.bits[i] != 0) {
-                            int i2 = Arena.this.mask;
-                            int i3 = this.bits[i];
-                            if ((i2 & i3) == i3) {
-                                z = true;
-                            }
-                        }
-                        z = false;
-                    }
-                    circle(canvas, fPx, fPy, fRad, z, strArr[i], i);
-                }
-            }
-            float fPx2 = px(0);
-            float fPy2 = py(0);
-            this.p.setTextSize(this.r * 0.86f);
-            canvas.drawText("▲", fPx2, fPy2 - (this.r * 1.42f), this.p);
-            canvas.drawText("▼", fPx2, (this.r * 2.0f) + fPy2, this.p);
-            float f = this.r;
-            canvas.drawText("◀", fPx2 - (f * 1.8f), (f * 0.3f) + fPy2, this.p);
-            float f2 = this.r;
-            canvas.drawText("▶", (1.8f * f2) + fPx2, (f2 * 0.3f) + fPy2, this.p);
-            float f3 = 0.0f;
-            float f4 = ((Arena.this.mask & 128) > 0 ? this.r : (Arena.this.mask & 64) > 0 ? -this.r : 0.0f) + fPx2;
-            if ((Arena.this.mask & 32) > 0) {
-                f3 = this.r;
-            } else if ((Arena.this.mask & 16) > 0) {
-                f3 = -this.r;
-            }
-            circle(canvas, f4, f3 + fPy2, this.r * 0.88f, (Arena.this.mask & 240) != 0, "", 0);
-            if (Arena.this.edit) {
-                this.p.setColor(-11660525);
-                canvas.drawRect(0.29f * getWidth(), 0.42f * getHeight(), 0.71f * getWidth(), getHeight() * 0.56f, this.p);
-                this.p.setColor(-1);
-                this.p.setTextSize(this.r * 0.56f);
-                canvas.drawText(Arena.this.l("اسحب الأزرار ثم اضغط هنا للحفظ", "Drag controls • Tap here to save"), getWidth() / 2, getHeight() * 0.51f, this.p);
-            }
-        }
-
-        int hit(float f, float f2) {
-            for (int length = this.x.length - 1; length >= 0; length--) {
-                if ((length != 13 || Arena.this.fin || Arena.this.edit) && Math.hypot(f - px(length), f2 - py(length)) <= ((double) rad(length)) * 1.08d) {
-                    return length;
-                }
-            }
-            return -1;
-        }
-
-        @Override // android.view.View
-        public boolean onTouchEvent(MotionEvent motionEvent) {
-            float x;
-            float y;
-            int iHit;
-            int i;
-            int actionMasked = motionEvent.getActionMasked();
-            if (actionMasked == 3) {
-                Arena.this.mask = 0;
-                this.drag = -1;
-                invalidate();
-                return true;
-            }
-            if (Arena.this.edit) {
-                float x2 = motionEvent.getX() / getWidth();
-                float y2 = motionEvent.getY() / getHeight();
-                if (actionMasked == 0) {
-                    double d = x2;
-                    if (d > 0.29d && d < 0.71d) {
-                        double d2 = y2;
-                        if (d2 > 0.42d && d2 < 0.56d) {
-                            Arena.this.saveLayout();
-                            return true;
-                        }
-                    }
-                    this.drag = hit(motionEvent.getX(), motionEvent.getY());
-                }
-                if (actionMasked == 2 && (i = this.drag) >= 0) {
-                    this.x[i] = x2;
-                    this.y[i] = y2;
-                }
-                if (actionMasked == 1) {
-                    this.drag = -1;
-                }
-                invalidate();
-                return true;
-            }
-            int i2 = 0;
-            for (int i3 = 0; i3 < motionEvent.getPointerCount(); i3++) {
-                if (((actionMasked != 1 && actionMasked != 6) || i3 != motionEvent.getActionIndex()) && (iHit = hit((x = motionEvent.getX(i3)), (y = motionEvent.getY(i3)))) >= 0) {
-                    if (iHit == 0) {
-                        float fPx = x - px(0);
-                        float fPy = y - py(0);
-                        float f = this.r * 0.29f;
-                        if (Math.abs(fPx) > Math.max(f, Math.abs(fPy) * 0.42f)) {
-                            boolean z = fPx < 0.0f;
-                            this.faceLeft = z;
-                            i2 |= z ? 64 : 128;
-                        }
-                        if (Math.abs(fPy) > Math.max(f, Math.abs(fPx) * 0.42f)) {
-                            i2 |= fPy < 0.0f ? 16 : 32;
-                        }
-                    } else if (iHit == 12) {
-                        i2 |= (this.faceLeft ? 128 : 64) | 2048;
-                    } else if (iHit < 8 || iHit == 11) {
-                        i2 |= this.bits[iHit];
-                    } else if ((actionMasked == 0 || actionMasked == 5) && i3 == motionEvent.getActionIndex()) {
-                        if (iHit == 10) {
-                            Arena.this.home();
-                            return true;
-                        }
-                        if (iHit == 13) {
-                            if (!Arena.this.inMove) {
-                                Arena.this.finishes();
-                            }
-                            return true;
-                        }
-                        Arena.this.quick(iHit == 8);
-                    }
-                }
-            }
-            Arena.this.mask = i2;
-            invalidate();
-            return true;
-        }
-    }
 }
