@@ -1,0 +1,10 @@
+.gradle/
+**/build/
+local.properties
+.idea/
+*.iml
+*.jks
+*.keystore
+app/src/main/assets/game.bin
+app/src/main/res/drawable/cover.jpg
+app/src/main/res/drawable/icon.png
